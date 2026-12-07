@@ -4798,6 +4798,90 @@ defmodule AshPostgres.MigrationGeneratorTest do
                ~S{references(:users, column: :id, with: [org_id: :org_id], match: :full, name: "user_things_user_id_fkey", type: :uuid, prefix: "public")}
     end
 
+    test "match_tenant? references are ordered after tenant column and unique index", %{
+      snapshot_path: snapshot_path,
+      migration_path: migration_path
+    } do
+      defresource Org, "orgs" do
+        attributes do
+          uuid_primary_key(:id, writable?: true)
+        end
+      end
+
+      defresource Group, "groups" do
+        postgres do
+          custom_indexes do
+            index([:id], unique: true)
+          end
+        end
+
+        multitenancy do
+          strategy(:attribute)
+          attribute(:org_id)
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+        end
+
+        relationships do
+          belongs_to(:org, Org, allow_nil?: false)
+        end
+      end
+
+      defresource Membership, "group_memberships" do
+        postgres do
+          references do
+            reference(:group, match_tenant?: true)
+          end
+        end
+
+        multitenancy do
+          strategy(:attribute)
+          attribute(:org_id)
+        end
+
+        attributes do
+          uuid_primary_key(:id)
+        end
+
+        relationships do
+          belongs_to(:org, Org, allow_nil?: false)
+          belongs_to(:group, Group, allow_nil?: false)
+        end
+      end
+
+      defdomain([Org, Group, Membership])
+
+      AshPostgres.MigrationGenerator.generate(Domain,
+        snapshot_path: snapshot_path,
+        migration_path: migration_path,
+        quiet: true,
+        format: false,
+        auto_name: true
+      )
+
+      assert [file] =
+               Path.wildcard("#{migration_path}/**/*_migrate_resources*.exs")
+               |> Enum.reject(&String.contains?(&1, "extensions"))
+
+      contents = File.read!(file)
+
+      assert contents =~
+               ~S{references(:groups, column: :id, with: [org_id: :org_id], match: :full, name: "group_memberships_group_id_fkey", type: :uuid, prefix: "public")}
+
+      assert {index_pos, _} =
+               :binary.match(contents, ~S{create index(:groups, [:org_id, :id], unique: true)})
+
+      assert {reference_pos, _} =
+               :binary.match(
+                 contents,
+                 ~S{references(:groups, column: :id, with: [org_id: :org_id]}
+               )
+
+      assert index_pos < reference_pos
+    end
+
     test "match_tenant? infers match: :simple on nullable references", %{
       snapshot_path: snapshot_path,
       migration_path: migration_path

@@ -95,10 +95,10 @@ defmodule AshPostgres.MigrationGenerator.Operation do
         when not is_nil(source_attribute) and reference_attribute != destination_attribute do
       # Non-primary-key destinations always include the tenant column.
       # Primary-key destinations only do so when match_tenant?: true (opt-in).
-      if !Map.get(reference, :primary_key?, false) or Map.get(reference, :match_tenant?) do
+      if match_tenant_column?(reference) do
         with_targets =
-          [{as_atom(source_attribute), as_atom(destination_attribute)}]
-          |> Enum.into(reference.match_with || %{})
+          reference
+          |> match_with_targets(source_attribute)
           |> with_targets()
 
         # Defaults to `match: :full`; the verifier only allows other match types
@@ -124,7 +124,41 @@ defmodule AshPostgres.MigrationGenerator.Operation do
       end
     end
 
-    def with_targets(targets) when is_map(targets) do
+    def match_with_targets(reference, source_attribute \\ nil)
+
+    def match_with_targets(
+          %{
+            destination_attribute: reference_attribute,
+            multitenancy: %{strategy: :attribute, attribute: destination_attribute}
+          } = reference,
+          source_attribute
+        )
+        when not is_nil(source_attribute) and reference_attribute != destination_attribute do
+      if match_tenant_column?(reference) do
+        reference.match_with
+        |> match_with_list()
+        |> Enum.reject(fn {source, _destination} ->
+          as_atom(source) == as_atom(source_attribute)
+        end)
+        |> Kernel.++([{as_atom(source_attribute), as_atom(destination_attribute)}])
+      else
+        reference.match_with
+      end
+    end
+
+    def match_with_targets(reference, _), do: reference.match_with
+
+    defp match_with_list(nil), do: []
+    defp match_with_list(targets), do: Enum.to_list(targets)
+
+    defp match_tenant_column?(reference) do
+      !Map.get(reference, :primary_key?, false) || Map.get(reference, :match_tenant?)
+    end
+
+    def with_targets(targets) when is_map(targets),
+      do: targets |> Enum.to_list() |> with_targets()
+
+    def with_targets(targets) when is_list(targets) do
       targets_string =
         targets
         |> Enum.map_join(", ", fn {source, destination} -> "#{source}: :#{destination}" end)

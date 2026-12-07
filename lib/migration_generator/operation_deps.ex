@@ -332,9 +332,14 @@ defmodule AshPostgres.MigrationGenerator.OperationDeps do
   @doc "Facts that must already be provided (by some other operation) before `op` can run."
   def requires(op) do
     case op do
-      %Operation.AddAttribute{table: table, schema: schema, attribute: attribute} ->
+      %Operation.AddAttribute{
+        table: table,
+        schema: schema,
+        attribute: attribute,
+        multitenancy: multitenancy
+      } ->
         [{:table_ready, key(table, schema)}] ++
-          reference_requirements(attribute, table, schema)
+          reference_requirements(attribute, table, schema, multitenancy)
 
       # `ALTER CONSTRAINT ... DEFERRABLE` runs against a foreign key an `AddAttribute`
       # in this batch creates (it provides `table_columns_settled`); without this it
@@ -378,7 +383,8 @@ defmodule AshPostgres.MigrationGenerator.OperationDeps do
           {:column_ready, key(table, schema, old_attribute.source)},
           {:column_ready, key(table, schema, new_attribute.source)}
         ] ++
-          serial_sequence_requirements ++ reference_requirements(new_attribute, table, schema)
+          serial_sequence_requirements ++
+          reference_requirements(new_attribute, table, schema, op.multitenancy)
 
       %Operation.SerialSequenceTransition{
         table: table,
@@ -562,18 +568,21 @@ defmodule AshPostgres.MigrationGenerator.OperationDeps do
   defp reference_requirements(
          %{references: %{table: table, destination_attribute: column} = reference} = attribute,
          own_table,
-         own_schema
+         own_schema,
+         multitenancy
        ) do
     schema = Map.get(reference, :schema)
-    match_with = Map.get(reference, :match_with) || %{}
 
-    # A composite foreign key (`with:` via match_with) references the
-    # destination column plus the match_with destination columns. Postgres
-    # requires one unique index covering exactly that column set, so the FK
-    # must run after each referenced column exists and after the covering
+    match_with =
+      Operation.Helper.match_with_targets(reference, source_tenant_attribute(multitenancy)) || %{}
+
+    # A composite foreign key (`with:` via match_with or match_tenant?)
+    # references the destination column plus the match_with destination columns.
+    # Postgres requires one unique index covering exactly that column set, so
+    # the FK must run after each referenced column exists and after the covering
     # unique index (when either is created in this same batch).
     destination_columns =
-      [column | Map.values(match_with)]
+      [column | Enum.map(match_with, fn {_source, destination} -> destination end)]
       |> Enum.map(&normalize_column/1)
 
     column_set = destination_columns |> Enum.uniq() |> Enum.sort()
@@ -585,7 +594,7 @@ defmodule AshPostgres.MigrationGenerator.OperationDeps do
     # source column is excluded — it's the column this very operation adds.
     source_columns =
       match_with
-      |> Map.keys()
+      |> Enum.map(fn {source, _destination} -> source end)
       |> Enum.map(&normalize_column/1)
       |> Enum.reject(&(&1 == normalize_column(attribute.source)))
 
@@ -594,7 +603,10 @@ defmodule AshPostgres.MigrationGenerator.OperationDeps do
       Enum.map(source_columns, &{:column_ready, key(own_table, own_schema, &1)})
   end
 
-  defp reference_requirements(_, _, _), do: []
+  defp reference_requirements(_, _, _, _), do: []
+
+  defp source_tenant_attribute(%{strategy: :attribute, attribute: attribute}), do: attribute
+  defp source_tenant_attribute(_), do: nil
 
   # The columns the rendered unique index actually covers: attribute-strategy
   # multitenancy prefixes the tenant attribute at render time (see
